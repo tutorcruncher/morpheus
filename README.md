@@ -6,6 +6,10 @@
 
 MIT license, Copyright (c) 2021 TutorCruncher & Samuel Colvin. See [LICENSE](LICENSE) for details.
 
+**Current Manager:** Sandeep Thapa
+
+**Dependency uprevs:** monthly, on the first working day of the month. Review and merge the Dependabot PRs, tag, deploy, then check the build and deploy for errors.
+
 "The Greek God of Dreams who delivered messages from the gods to the mortal world"
 
 Okay, chill. We're not normally that astronomically arrogant. Just the obvious mythological name for a messaging
