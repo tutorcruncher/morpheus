@@ -6,6 +6,10 @@
 
 MIT license, Copyright (c) 2021 TutorCruncher & Samuel Colvin. See [LICENSE](LICENSE) for details.
 
+**Current Manager:** Sandeep Thapa
+
+**Dependency uprevs:** monthly, on the first working day of the month. Review and merge the Dependabot PRs, tag, deploy, then check the build and deploy for errors.
+
 "The Greek God of Dreams who delivered messages from the gods to the mortal world"
 
 Okay, chill. We're not normally that astronomically arrogant. Just the obvious mythological name for a messaging
@@ -15,10 +19,6 @@ What *morpheus* does:
 * sends emails and SMSs fast using [Mandrill](https://www.mandrillapp.com/docs/), SES (TODO) and [Messagebird](https://www.messagebird.com/en/) (SMS). One http request to send 5000 emails or SMSs.
 * generate PDFs for attachments given HTML using wkhtmltopdf.
 * provide a searchable history of sent messages and delivery analytics.
-
-Here's a picture to help explain:
-
-![Morpheus and Iris](https://raw.githubusercontent.com/tutorcruncher/morpheus/master/morpheus.png)
 
 ## Usage
 
