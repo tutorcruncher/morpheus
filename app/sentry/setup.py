@@ -1,6 +1,7 @@
 from urllib.parse import urlsplit
 
 import sentry_sdk
+from sentry_sdk.scrubber import DEFAULT_DENYLIST, EventScrubber
 
 from app.core.config import settings
 
@@ -19,6 +20,13 @@ INBOUND_FUNCTIONS = {
 # the email passes through, such as a codec.
 OWN_PACKAGE = 'app'
 FILTERED = '[Filtered]'
+# The copies to the mirror database (issue #502). An event from one is sent without any frame's local variables:
+# they hold the rows copied (addresses, subjects, bodies) and, on a failed connect, the mirror's password.
+MIRROR_MODULE = 'app.messages.mirror'
+# A failed connect to either database leaves its password in these local variables of SQLAlchemy and psycopg2,
+# below the top-level names Sentry's own scrubber checks: `cparams` and `mutable_cparams` (SQLAlchemy),
+# `dsn` and `kwargs['password']` (psycopg2). `kwargs` is caught by scrubbing nested keys.
+DATABASE_PASSWORD_VARIABLES = ['dsn', 'cparams', 'mutable_cparams']
 
 
 def _is_inbound_frame(frame: dict) -> bool:
@@ -34,19 +42,23 @@ def before_send(event: dict, hint: dict) -> dict:
     """
     Take the email out of an event raised while one received at a chat reply address was handled (see
     `INBOUND_WEBHOOK_PATH`). The exception's message goes too unless our own code raised it: none of ours
-    quotes the email, and a library's can.
+    quotes the email, and a library's can. Take the rows and the password out of an event from a copy to the
+    mirror database (see `MIRROR_MODULE`).
     """
     path = urlsplit((event.get('request') or {}).get('url') or '').path
     exceptions = (event.get('exception') or {}).get('values') or []
     stacks = [(exception, (exception.get('stacktrace') or {}).get('frames') or []) for exception in exceptions]
-    if path != INBOUND_WEBHOOK_PATH and not any(_is_inbound_frame(frame) for __, frames in stacks for frame in frames):
+    frames = [frame for __, stack in stacks for frame in stack]
+    inbound = path == INBOUND_WEBHOOK_PATH or any(_is_inbound_frame(frame) for frame in frames)
+    if not inbound and not any(frame.get('module') == MIRROR_MODULE for frame in frames):
         return event
-    event.pop('request', None)
-    for exception, frames in stacks:
-        for frame in frames:
-            frame.pop('vars', None)
-        if not frames or (frames[-1].get('module') or '').split('.')[0] != OWN_PACKAGE:
-            exception['value'] = FILTERED
+    for frame in frames:
+        frame.pop('vars', None)
+    if inbound:
+        event.pop('request', None)
+        for exception, stack in stacks:
+            if not stack or (stack[-1].get('module') or '').split('.')[0] != OWN_PACKAGE:
+                exception['value'] = FILTERED
     return event
 
 
@@ -60,4 +72,5 @@ def init_sentry() -> None:
         # also keeps a Celery task's arguments, which for the inbound tasks are the email, out of its events
         send_default_pii=False,
         before_send=before_send,  # ty:ignore[invalid-argument-type]
+        event_scrubber=EventScrubber(denylist=DEFAULT_DENYLIST + DATABASE_PASSWORD_VARIABLES, recursive=True),
     )

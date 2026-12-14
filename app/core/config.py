@@ -15,8 +15,10 @@ class Settings(BaseSettings):
     mirror_database_url: str | None = None
     # Copies waiting in the mirror queue or held for a retry past which writes stop queueing them, so
     # a stopped mirror worker cannot fill the Redis the send tasks share; check_mirror re-queues the
-    # rows skipped. A copy takes about 1.7 KB of Redis, so this default is about 340 MB.
-    mirror_max_backlog: int = 200_000
+    # rows skipped, so a low cap loses nothing for good. A copy takes about 1 KB of Redis waiting in the queue and
+    # up to about 2.1 KB held for a retry, so this default is at most about 55 MB. Production Redis has already hit
+    # maxmemory once (#572): size this from the plan's maxmemory less its normal peak, not up from the default.
+    mirror_max_backlog: int = 25_000
     # Heroku's rediscloud add-on sets REDISCLOUD_URL; honour it as the source of truth and
     # only fall back to REDIS_URL. AliasChoices checks the names in order, first found wins,
     # matching the legacy foxglove env=['REDISCLOUD_URL', 'REDIS_URL'] precedence.

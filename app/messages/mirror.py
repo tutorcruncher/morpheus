@@ -32,10 +32,12 @@ RDS over the new primary:
 Delete this module once Heroku Postgres is the primary database.
 """
 
+import functools
 import logging
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from itertools import batched
+from types import FunctionType
 from typing import Any
 
 from sqlalchemy import (
@@ -160,6 +162,24 @@ def _backlog_full_check() -> bool:
     return full
 
 
+def _never_fails(listener: FunctionType) -> Callable[..., None]:
+    """Run a listener without ever raising: it runs inside the write's own flush, commit or rollback.
+
+    A listener that raised would fail the send's commit, or raise from commit() once the row is stored, so no
+    send task is queued. A copy it drops is one check_mirror finds and re-queues.
+    """
+
+    @functools.wraps(listener)
+    def run(*args: Any) -> None:
+        try:
+            listener(*args)
+        except Exception:
+            logger.exception('mirror listener %s failed', listener.__name__)
+
+    return run
+
+
+@_never_fails
 def _record_write(mapper: Mapper, connection: Connection, target: SQLModel) -> None:
     if not settings.mirror_database_url:
         return
@@ -169,12 +189,14 @@ def _record_write(mapper: Mapper, connection: Connection, target: SQLModel) -> N
     pending.setdefault(mapper.local_table.name, set()).add(target.id)  # ty:ignore[unresolved-attribute]
 
 
+@_never_fails
 def _mark_committed(session: DBSession) -> None:
     ready = session.info.setdefault(READY_KEY, {})
     for table_name, ids in session.info.pop(PENDING_KEY, {}).items():
         ready.setdefault(table_name, set()).update(ids)
 
 
+@_never_fails
 def _queue_ready(session: DBSession, transaction: SessionTransaction) -> None:
     # after_commit fires while the session still holds its pooled connection, so queueing there
     # would hold the connection across a broker round trip (MORPHEUS-3DNG). The root transaction's
@@ -184,6 +206,7 @@ def _queue_ready(session: DBSession, transaction: SessionTransaction) -> None:
             mirror_ids(table_name, sorted(ids))
 
 
+@_never_fails
 def _drop_pending(session: DBSession) -> None:
     session.info.pop(PENDING_KEY, None)
     session.info.pop(READY_KEY, None)

@@ -1,9 +1,11 @@
 """Writes copied to the mirror database while Morpheus moves from RDS to Heroku Postgres (issue #502)."""
 
+import json
 import os
 import subprocess
 import sys
 from datetime import datetime, timezone
+from unittest.mock import Mock
 
 import pytest
 from celery.exceptions import Retry
@@ -17,6 +19,7 @@ from app.core.celery import celery_app
 from app.core.config import settings as app_settings
 from app.messages import mirror as mirror_module, tasks
 from app.messages.models import Company, Event, Message
+from app.sentry.setup import before_send, init_sentry
 from tests.test_email import send_with_link
 
 TABLES = ('companies', 'message_groups', 'messages', 'events', 'links')
@@ -300,6 +303,39 @@ def test_queue_failure_does_not_fail_the_write(send_email, monkeypatch, caplog, 
     assert 'failed to queue mirror of messages' in caplog.text
 
 
+def mirror_bug(*args):
+    raise RuntimeError('mirror bug')
+
+
+@pytest.mark.parametrize('name, listener', [('object_session', '_record_write'), ('mirror_ids', '_queue_ready')])
+def test_listener_error_does_not_fail_the_send(name, listener, send_email, monkeypatch, caplog, mirror):
+    """The listeners run inside the send's own flush and commit: one that raised would lose the send."""
+    monkeypatch.setattr(mirror_module, name, mirror_bug)
+
+    send_email()
+
+    # Stored by the send task, so the request's commit returned and queued it.
+    assert len(rows(db_module.engine, 'messages')) == 1
+    assert f'mirror listener {listener} failed' in caplog.text
+
+
+def test_listener_error_does_not_fail_a_commit_or_rollback(db, monkeypatch, caplog, mirror):
+    # An unhashable key makes every listener that reads the session's mirror ids raise. dict.pop returns its
+    # default from an empty dict without hashing the key, so the session's info is never left empty.
+    monkeypatch.setattr(mirror_module, 'READY_KEY', [])
+    db.info['unrelated'] = True
+
+    db.add(Company(code='rolled-back'))
+    db.flush()
+    db.rollback()
+    db.add(Company(code='kept'))
+    db.commit()
+
+    assert [r['code'] for r in rows(db_module.engine, 'companies')] == ['kept']
+    for listener in ('_mark_committed', '_queue_ready', '_drop_pending'):
+        assert f'mirror listener {listener} failed' in caplog.text, listener
+
+
 def test_copies_not_queued_past_backlog_cap(send_email, monkeypatch, caplog, mirror):
     monkeypatch.setattr(app_settings, 'mirror_max_backlog', 2)
     monkeypatch.setattr(mirror_module, '_backlog_full', False)
@@ -491,3 +527,77 @@ def test_copy_queued_before_mirror_url_was_unset_is_dropped(monkeypatch):
     monkeypatch.setattr(mirror_module, 'get_session', lambda: pytest.fail('read the primary'))
 
     mirror_module.mirror_rows('companies', [1])
+
+
+# Sentry ---------------------------------------------------------------------------------------------------------
+
+PASSWORD = 'pw-c41d-secret'
+
+
+def sentry_events(monkeypatch, raises) -> list[dict]:
+    """Capture the exception `raises` raises with the SDK set up as init_sentry sets it up; return the events sent."""
+    import sentry_sdk
+    from sentry_sdk.transport import Transport
+
+    sent = []
+
+    class KeepEvents(Transport):
+        def capture_envelope(self, envelope):
+            sent.extend(item.payload.json for item in envelope.items if item.type == 'event')
+
+    init = Mock()
+    monkeypatch.setattr(app_settings, 'sentry_dsn', 'https://example@sentry.io/1')
+    monkeypatch.setattr('sentry_sdk.init', init)
+    init_sentry()
+    with sentry_sdk.isolation_scope(), sentry_sdk.new_scope():
+        client = sentry_sdk.Client(**init.call_args.kwargs, transport=KeepEvents)
+        sentry_sdk.get_current_scope().set_client(client)
+        with pytest.raises(OperationalError) as exc_info:
+            raises()
+        sentry_sdk.capture_exception(exc_info.value)
+        client.flush()
+    assert len(sent) == 1
+    return sent
+
+
+def unreachable(url) -> str:
+    # Port 1 refuses at once.
+    return make_url(url).set(password=PASSWORD, host='127.0.0.1', port=1).render_as_string(hide_password=False)
+
+
+def test_failed_copy_reaches_sentry_without_the_password_or_rows(monkeypatch, mirror_url):
+    monkeypatch.setattr(app_settings, 'mirror_database_url', unreachable(mirror_url))
+    monkeypatch.setattr(mirror_module, '_mirror_engine', None)
+
+    (event,) = sentry_events(monkeypatch, lambda: mirror_module.mirror_rows('companies', [1]))
+
+    frames = event['exception']['values'][-1]['stacktrace']['frames']
+    assert 'app.messages.mirror' in [f.get('module') for f in frames]
+    assert 'psycopg2' in [f.get('module') for f in frames]
+    assert [f for f in frames if 'vars' in f] == []
+    assert PASSWORD not in json.dumps(event)
+
+
+def test_failed_primary_connect_reaches_sentry_without_the_password(monkeypatch):
+    engine = db_module.make_engine(unreachable(app_settings.database_url), 1, 0, connect_timeout=5)
+
+    def connect():
+        with engine.connect():
+            pass
+
+    (event,) = sentry_events(monkeypatch, connect)
+
+    frames = event['exception']['values'][-1]['stacktrace']['frames']
+    # Sentry keeps every frame's variables here: the scrubber blanks only the ones that hold the password.
+    variables = {(f.get('module'), name) for f in frames for name in f.get('vars', {})}
+    assert {('psycopg2', 'dsn'), ('psycopg2', 'kwargs'), ('sqlalchemy.engine.create', 'cparams')} <= variables
+    assert PASSWORD not in json.dumps(event)
+    engine.dispose()
+
+
+def test_other_events_keep_their_variables():
+    event = {
+        'exception': {'values': [{'stacktrace': {'frames': [{'module': 'app.messages.tasks', 'vars': {'a': 1}}]}}]}
+    }
+
+    assert before_send(event, {})['exception']['values'][0]['stacktrace']['frames'][0]['vars'] == {'a': 1}
